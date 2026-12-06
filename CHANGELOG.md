@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2 - 2026-12-06
+
+- Update TOML, which RustQuit uses to read its settings, to 1.2.3.
+- Update automated dependency and security checks.
+
 ## 0.5.1 - 2026-11-15
 
 ### Fixed
