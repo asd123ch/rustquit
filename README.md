@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.5.2" src="https://img.shields.io/badge/version-0.5.2-2f81f7">
+  <img alt="Version 0.5.3" src="https://img.shields.io/badge/version-0.5.3-2f81f7">
   <a href="LICENSE"><img alt="GNU AGPL v3.0" src="https://img.shields.io/badge/license-AGPLv3-3da639"></a>
   <img alt="macOS 13 or newer" src="https://img.shields.io/badge/macOS-13%2B-black">
   <a href="#privacy-and-security"><img alt="Privacy: no telemetry" src="https://img.shields.io/badge/privacy-no_telemetry-6f42c1"></a>
@@ -69,7 +69,8 @@ failure modes reported with SwiftQuit such as
 - Window events trigger fresh counts, not an immediate quit. RustQuit checks
   again after the delay, so a newly opened window can cancel the request.
 - Minimized windows and windows on other desktops count as open. Switching
-  Spaces cancels pending quit decisions.
+  Spaces cancels pending quits. RustQuit ignores quit triggers while macOS
+  settles after the switch.
 - If Accessibility or window-server state cannot be checked reliably, the
   app stays running. Finder, RustQuit and core system tools are always protected.
 

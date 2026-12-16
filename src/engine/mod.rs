@@ -17,7 +17,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -31,10 +31,9 @@ use watcher::Watcher;
 use crate::config::{Config, ConfigHandle, FilterMode, is_app_listed};
 use recent::RecentQuitsHandle;
 
-/// AX events around a Space switch are noisy (windows can briefly
-/// disappear from AXWindows); pending quits are deferred this long after
-/// the active Space changed.
-const SPACE_CHANGE_GRACE_SECS: f64 = 3.0;
+/// AX and CG may both briefly lose windows during a Space switch. Do not
+/// use signals from this interval to start or resume an auto-quit.
+const SPACE_CHANGE_GRACE: Duration = Duration::from_secs(3);
 const PENDING_TERMINATION_TIMEOUT_SECS: f64 = 30.0;
 const RECOUNT_QUEUE_CAPACITY: usize = 256;
 const WINDOW_SYNC_RETRY_SECS: f64 = 0.5;
@@ -89,6 +88,21 @@ struct RecountRequest {
     phase: RecountPhase,
 }
 
+impl RecountRequest {
+    fn for_stable_space(
+        pid: libc::pid_t,
+        generation: u64,
+        phase: RecountPhase,
+        space_change_recent: bool,
+    ) -> Option<Self> {
+        (!space_change_recent).then_some(Self {
+            pid,
+            generation,
+            phase,
+        })
+    }
+}
+
 struct RecountResult {
     request: RecountRequest,
     count: ax::AxResult<counter::WindowCount>,
@@ -117,7 +131,6 @@ struct QuitSnapshot {
 #[derive(Debug, PartialEq, Eq)]
 enum QuitStep {
     Cancel,
-    Defer,
     Recount,
     Terminate,
 }
@@ -134,11 +147,9 @@ fn next_quit_step(
         || snapshot.terminated
         || !snapshot.finished_launching
         || snapshot.pending
+        || snapshot.space_change_recent
     {
         return QuitStep::Cancel;
-    }
-    if snapshot.space_change_recent {
-        return QuitStep::Defer;
     }
     match cg_count {
         None => QuitStep::Recount,
@@ -160,9 +171,7 @@ fn invalidate_generations<'a>(nonce: &Cell<u64>, generations: impl Iterator<Item
 }
 
 fn space_change_recent_at(last: Option<Instant>, now: Instant) -> bool {
-    last.is_some_and(|last| {
-        now.saturating_duration_since(last).as_secs_f64() < SPACE_CHANGE_GRACE_SECS
-    })
+    last.is_some_and(|last| now.saturating_duration_since(last) < SPACE_CHANGE_GRACE)
 }
 
 /// Ordered-out standard windows are ambiguous: they may be app-internal
@@ -524,16 +533,6 @@ impl Engine {
             None,
         ) {
             QuitStep::Cancel => return,
-            QuitStep::Defer => {
-                quitter::schedule(
-                    Rc::downgrade(self),
-                    pid,
-                    generation,
-                    evidence,
-                    SPACE_CHANGE_GRACE_SECS,
-                );
-                return;
-            }
             QuitStep::Recount => {}
             QuitStep::Terminate => unreachable!(),
         }
@@ -553,11 +552,13 @@ impl Engine {
     }
 
     fn request_recount(self: &Rc<Self>, pid: libc::pid_t, generation: u64, phase: RecountPhase) {
-        match self.recount_tx.try_send(RecountRequest {
-            pid,
-            generation,
-            phase,
-        }) {
+        let Some(request) =
+            RecountRequest::for_stable_space(pid, generation, phase, self.space_change_recent())
+        else {
+            tracing::debug!(pid, ?phase, "recount ignored during Space transition");
+            return;
+        };
+        match self.recount_tx.try_send(request) {
             Ok(()) => {
                 self.outstanding_recounts
                     .set(self.outstanding_recounts.get() + 1);
@@ -652,9 +653,9 @@ impl Engine {
                     delay,
                 );
             }
-            RecountPhase::FinalCheck(evidence) => {
+            RecountPhase::FinalCheck(_) => {
                 drop(watchers);
-                self.finish_quit_after_recount(request.pid, request.generation, evidence, cg_count);
+                self.finish_quit_after_recount(request.pid, request.generation, cg_count);
             }
         }
     }
@@ -663,7 +664,6 @@ impl Engine {
         self: &Rc<Self>,
         pid: libc::pid_t,
         generation: u64,
-        evidence: QuitEvidence,
         cg_count: Option<usize>,
     ) {
         let watchers = self.watchers.borrow();
@@ -676,16 +676,6 @@ impl Engine {
             Some(cg_count),
         ) {
             QuitStep::Cancel => return,
-            QuitStep::Defer => {
-                quitter::schedule(
-                    Rc::downgrade(self),
-                    pid,
-                    generation,
-                    evidence,
-                    SPACE_CHANGE_GRACE_SECS,
-                );
-                return;
-            }
             QuitStep::Terminate => {}
             QuitStep::Recount => unreachable!(),
         }
@@ -753,7 +743,6 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn ready() -> QuitSnapshot {
         QuitSnapshot {
@@ -817,13 +806,13 @@ mod tests {
     }
 
     #[test]
-    fn spaces_defer_fresh_checks_but_never_revive_stale_generations() {
+    fn space_transition_cancels_pending_quit_checks_without_retry() {
         let snapshot = QuitSnapshot {
             space_change_recent: true,
             ..ready()
         };
         for cg in [None, Some(Some(0))] {
-            assert_eq!(next_quit_step(&snapshot, 12, cg), QuitStep::Defer);
+            assert_eq!(next_quit_step(&snapshot, 12, cg), QuitStep::Cancel);
             assert_eq!(next_quit_step(&snapshot, 11, cg), QuitStep::Cancel);
         }
     }
@@ -863,6 +852,39 @@ mod tests {
             Some(now + Duration::from_secs(1)),
             now
         ));
+    }
+
+    #[test]
+    fn close_during_space_change_cannot_queue_a_quit_after_grace_expires() {
+        let switched_at = Instant::now();
+        let close_event = switched_at + Duration::from_millis(2069);
+        let delayed_check = close_event + Duration::from_millis(1053);
+
+        for phase in [
+            RecountPhase::WindowDestroyed,
+            RecountPhase::WindowStateChanged,
+        ] {
+            assert!(
+                RecountRequest::for_stable_space(
+                    1,
+                    12,
+                    phase,
+                    space_change_recent_at(Some(switched_at), close_event),
+                )
+                .is_none(),
+                "must not queue {phase:?} during the Space transition"
+            );
+            assert!(
+                RecountRequest::for_stable_space(
+                    1,
+                    12,
+                    phase,
+                    space_change_recent_at(Some(switched_at), delayed_check),
+                )
+                .is_some(),
+                "a new {phase:?} after the Space transition must still work"
+            );
+        }
     }
 
     #[test]

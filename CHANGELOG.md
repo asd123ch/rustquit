@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.3 - 2026-12-16
+
+- Discard quit triggers during a desktop switch so an app stays open when
+  macOS briefly loses track of its remaining windows.
+- Update Serde and serde_json in the app and fuzz tests, and update CodeQL
+  to pick up upstream security fixes.
+
 ## 0.5.2 - 2026-12-06
 
 - Update TOML, which RustQuit uses to read its settings, to 1.2.3.
